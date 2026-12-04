@@ -1,13 +1,9 @@
 """
-Open Food Facts read-only integration for packaged foods.
+Open Food Facts integration for packaged foods.
 
-- Global search by default (no country filter unless explicitly requested).
-- Searches product name, brand and ingredients using the Open Food Facts
-  legacy full-text search endpoint.
-- Ranks returned products against the user's query to improve relevance.
-- Barcode lookup uses Open Food Facts API v3.
-- Missing nutrition values remain None (unknown), never zero.
-- Does not automatically retry 503/429 responses, to respect API limits.
+Text search: Search-a-licious (dedicated full-text search service).
+Barcode lookup: Open Food Facts Product API v3.
+Missing nutrients remain None (unknown), never zero.
 """
 import os
 import re
@@ -16,62 +12,79 @@ from typing import Any, Optional
 
 import requests
 
-OFF_BASE = "https://world.openfoodfacts.org"
+OFF_PRODUCT_BASE = "https://world.openfoodfacts.org"
+OFF_SEARCH_BASE = "https://search.openfoodfacts.org"
 OFF_USER_AGENT = os.getenv(
     "OFF_USER_AGENT",
-    "PersonalNutritionRecipeCoach/0.2 (contact: configure OFF_USER_AGENT in Render)",
+    "PersonalNutritionRecipeCoach/0.3 (contact: configure OFF_USER_AGENT in Render)",
 )
 TIMEOUT_SECONDS = 20
 
-FIELDS = ",".join([
+PRODUCT_FIELDS = [
     "code", "product_name", "product_name_en", "brands", "quantity",
     "ingredients_text", "ingredients_text_en", "allergens", "allergens_tags",
     "nutriments", "nutrition_data_per", "nutrition_data_prepared_per",
     "countries_tags", "categories_tags", "completeness", "last_modified_t",
-])
+]
 
 def _headers() -> dict[str, str]:
-    return {"User-Agent": OFF_USER_AGENT, "Accept": "application/json"}
+    return {
+        "User-Agent": OFF_USER_AGENT,
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+    }
 
-def _request(url: str, params: Optional[dict] = None) -> dict[str, Any]:
+def _get_json(url: str, params: Optional[dict] = None) -> dict[str, Any]:
     try:
-        response = requests.get(
-            url, params=params, headers=_headers(), timeout=TIMEOUT_SECONDS
-        )
-        if response.status_code == 429:
-            return {
-                "_off_error": "rate_limited",
-                "_off_message": (
-                    "Open Food Facts istek sınırına ulaşıldı. Bir süre bekleyip "
-                    "daha sonra tekrar deneyin."
-                ),
-            }
-        if response.status_code == 503:
-            return {
-                "_off_error": "temporarily_unavailable",
-                "_off_message": (
-                    "Open Food Facts şu anda geçici olarak hizmet veremiyor (HTTP 503). "
-                    "Bir süre bekleyip tekrar deneyin."
-                ),
-            }
+        response = requests.get(url, params=params, headers=_headers(), timeout=TIMEOUT_SECONDS)
         response.raise_for_status()
-        data = response.json()
-        if not isinstance(data, dict):
-            raise ValueError("Unexpected Open Food Facts response format.")
-        return data
+        result = response.json()
+        if not isinstance(result, dict):
+            raise ValueError("Unexpected JSON response")
+        return result
     except requests.Timeout as exc:
-        raise RuntimeError(
-            "Open Food Facts isteği zaman aşımına uğradı. Daha sonra tekrar deneyin."
-        ) from exc
+        raise RuntimeError("Open Food Facts request timed out.") from exc
     except requests.HTTPError as exc:
         status = exc.response.status_code if exc.response is not None else "unknown"
-        raise RuntimeError(f"Open Food Facts HTTP {status} hatası döndürdü.") from exc
+        if status in (429, 503):
+            raise RuntimeError(
+                f"Open Food Facts temporarily unavailable (HTTP {status}). "
+                "Wait before trying again; no automatic retry was made."
+            ) from exc
+        raise RuntimeError(f"Open Food Facts returned HTTP {status}.") from exc
     except requests.RequestException as exc:
-        raise RuntimeError(
-            f"Open Food Facts bağlantı hatası: {exc.__class__.__name__}."
-        ) from exc
+        raise RuntimeError(f"Open Food Facts connection error: {exc.__class__.__name__}.") from exc
     except ValueError as exc:
-        raise RuntimeError("Open Food Facts geçersiz JSON yanıtı döndürdü.") from exc
+        raise RuntimeError("Open Food Facts returned invalid JSON.") from exc
+
+def _post_json(url: str, payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        response = requests.post(
+            url, json=payload, headers=_headers(), timeout=TIMEOUT_SECONDS
+        )
+        response.raise_for_status()
+        result = response.json()
+        if not isinstance(result, dict):
+            raise ValueError("Unexpected JSON response")
+        return result
+    except requests.Timeout as exc:
+        raise RuntimeError("Search-a-licious request timed out.") from exc
+    except requests.HTTPError as exc:
+        status = exc.response.status_code if exc.response is not None else "unknown"
+        detail = ""
+        try:
+            body = exc.response.json()
+            detail = str(body.get("detail") or body.get("errors") or "")[:500]
+        except Exception:
+            pass
+        raise RuntimeError(
+            f"Open Food Facts Search-a-licious returned HTTP {status}. {detail} "
+            "No automatic retry was made."
+        ) from exc
+    except requests.RequestException as exc:
+        raise RuntimeError(f"Search-a-licious connection error: {exc.__class__.__name__}.") from exc
+    except ValueError as exc:
+        raise RuntimeError("Search-a-licious returned invalid JSON.") from exc
 
 def _number(value: Any) -> Optional[float]:
     if value is None or value == "":
@@ -85,8 +98,7 @@ def _normalise(value: Any) -> str:
     text = str(value or "").casefold()
     text = unicodedata.normalize("NFKD", text)
     text = "".join(ch for ch in text if not unicodedata.combining(ch))
-    text = re.sub(r"[^a-z0-9]+", " ", text)
-    return " ".join(text.split())
+    return " ".join(re.sub(r"[^a-z0-9]+", " ", text).split())
 
 def _clean_product(product: dict[str, Any]) -> dict[str, Any]:
     nutriments = product.get("nutriments") or {}
@@ -112,14 +124,12 @@ def _clean_product(product: dict[str, Any]) -> dict[str, Any]:
         "salt_g_per_100ml": _number(nutriments.get("salt_100ml")),
     }
     sodium_g = nutrition["sodium_g_per_100g"]
-    nutrition["sodium_mg_per_100g"] = (
-        round(sodium_g * 1000, 2) if sodium_g is not None else None
-    )
-
+    nutrition["sodium_mg_per_100g"] = round(sodium_g * 1000, 2) if sodium_g is not None else None
     return {
-        "barcode": product.get("code"),
-        "product_name": product.get("product_name") or product.get("product_name_en"),
-        "brands": product.get("brands"),
+        "barcode": product.get("code") or product.get("id"),
+        "product_name": product.get("product_name") or product.get("product_name_en")
+                        or product.get("name"),
+        "brands": product.get("brands") or product.get("brand"),
         "quantity": product.get("quantity"),
         "ingredients_text": product.get("ingredients_text") or product.get("ingredients_text_en"),
         "allergens": product.get("allergens"),
@@ -132,34 +142,34 @@ def _clean_product(product: dict[str, Any]) -> dict[str, Any]:
         "nutrition_per_100g_or_100ml": nutrition,
         "data_source": "Open Food Facts",
         "data_quality_notice": (
-            "Open Food Facts kullanıcı katkılı bir veritabanıdır. Bilgiler eksik, "
-            "eski veya hatalı olabilir; mümkünse güncel ambalaj etiketiyle doğrulayın."
+            "Community-contributed product data may be incomplete, outdated or inaccurate. "
+            "Verify against the current package label."
         ),
         "license_notice": (
-            "Open Food Facts verileri ODbL veritabanı lisansına, içerikler DbCL "
-            "koşullarına tabidir. Ticari yeniden dağıtım öncesinde atıf ve paylaşım "
-            "yükümlülükleri incelenmelidir."
+            "Open Food Facts database is under ODbL and individual contents under DbCL. "
+            "Review attribution and share-alike obligations before commercial redistribution."
         ),
     }
 
-def _query_score(query: str, product: dict[str, Any]) -> int:
-    q_tokens = set(_normalise(query).split())
-    if not q_tokens:
-        return 0
-    name = _normalise(product.get("product_name") or product.get("product_name_en"))
-    brand = _normalise(product.get("brands"))
-    ingredients = _normalise(
-        product.get("ingredients_text") or product.get("ingredients_text_en")
-    )
-    combined = set((name + " " + brand + " " + ingredients).split())
-    score = sum(3 for token in q_tokens if token in name.split())
-    score += sum(2 for token in q_tokens if token in brand.split())
-    score += sum(1 for token in q_tokens if token in ingredients.split())
-    # Small bonus for a fully contained phrase in product name or brand.
-    phrase = _normalise(query)
-    if phrase and (phrase in name or phrase in brand):
-        score += 4
-    return score
+def _extract_hits(data: dict[str, Any]) -> list[dict[str, Any]]:
+    """Handle common Elasticsearch-style and wrapped Search-a-licious response shapes."""
+    hits = data.get("hits")
+    if isinstance(hits, dict):
+        rows = hits.get("hits") or []
+        output = []
+        for row in rows:
+            if isinstance(row, dict):
+                source = row.get("_source") or row.get("document") or row
+                if isinstance(source, dict):
+                    output.append(source)
+        return output
+    if isinstance(hits, list):
+        return [x.get("_source", x) for x in hits if isinstance(x, dict)]
+    for key in ("results", "products", "documents", "items"):
+        rows = data.get(key)
+        if isinstance(rows, list):
+            return [x.get("_source", x) if isinstance(x, dict) else {} for x in rows]
+    return []
 
 def search_packaged_food(
     query: str,
@@ -167,63 +177,56 @@ def search_packaged_food(
     country: str = "",
 ) -> dict[str, Any]:
     """
-    Search Open Food Facts globally by default.
-    Set country='en:turkey' only when a Turkey-specific filter is desired.
+    Full-text search through Search-a-licious.
+    Turkish and English are searched together. Country filtering is off by default.
+    The optional country argument is retained for compatibility with main.py.
     """
     query = (query or "").strip()
     if len(query) < 2:
-        return {"status": "needs_more_detail", "message": "En az iki karakter girin."}
-
+        return {"status": "needs_more_detail", "message": "Enter at least two characters."}
     limit = max(1, min(int(limit), 20))
-    params = {
-        "search_terms": query,
-        "search_simple": 1,
-        "action": "process",
-        "json": 1,
+
+    payload: dict[str, Any] = {
+        "q": query,
+        "page": 1,
         "page_size": limit,
-        "fields": FIELDS,
+        "langs": ["tr", "en"],
+        "boost_phrase": True,
+        "fields": PRODUCT_FIELDS,
     }
+    # Do not inject country filters unless explicitly requested. Search syntax
+    # is service-config dependent, so country is reported as a requested filter
+    # rather than silently translated into an unverified Lucene field.
     if country:
-        params.update({
-            "tagtype_0": "countries",
-            "tag_contains_0": "contains",
-            "tag_0": country,
-        })
+        payload["q"] = f'{query} countries_tags:"{country}"'
 
-    data = _request(f"{OFF_BASE}/cgi/search.pl", params=params)
-    if data.get("_off_error"):
-        return {
-            "status": data["_off_error"],
-            "query": query,
-            "message": data.get("_off_message"),
-            "data_source": "Open Food Facts",
-        }
-
-    products = data.get("products") or []
+    data = _post_json(f"{OFF_SEARCH_BASE}/search", payload)
+    rows = _extract_hits(data)
     candidates = []
-    for product in products:
-        cleaned = _clean_product(product)
+    for row in rows:
+        cleaned = _clean_product(row)
         if cleaned.get("barcode") or cleaned.get("product_name"):
-            cleaned["query_relevance_score"] = _query_score(query, product)
             candidates.append(cleaned)
 
-    candidates.sort(key=lambda item: item.get("query_relevance_score", 0), reverse=True)
+    total = None
+    raw_hits = data.get("hits")
+    if isinstance(raw_hits, dict):
+        total_value = raw_hits.get("total")
+        total = total_value.get("value") if isinstance(total_value, dict) else total_value
+    if total is None:
+        total = data.get("count") or data.get("total")
 
     return {
         "status": "ok" if candidates else "no_results",
         "query": query,
         "country_filter": country or None,
         "returned": len(candidates),
+        "total_matches": total,
         "candidates": candidates,
-        "search_method": "Open Food Facts full-text search; global unless country is specified",
-        "next_step": (
-            "Önce marka, ürün adı ve barkodu kontrol edin. Doğru ürünü seçtikten sonra "
-            "get_packaged_food_nutrition aracını barkodla çağırın."
-        ),
-        "rate_limit_notice": (
-            "Arama API'sini otomatik tamamlama için kullanmayın. HTTP 429/503 "
-            "yanıtlarında bekleyin; otomatik tekrar yapılmaz."
-        ),
+        "search_method": "Open Food Facts Search-a-licious full-text API",
+        "languages": ["tr", "en"],
+        "next_step": "Choose the exact product and barcode, then call get_packaged_food_nutrition.",
+        "notice": "Search-a-licious result schema may evolve; verify product identity and label data.",
     }
 
 def get_packaged_food_nutrition(
@@ -232,29 +235,20 @@ def get_packaged_food_nutrition(
 ) -> dict[str, Any]:
     barcode = re.sub(r"\s+", "", str(barcode or ""))
     if not barcode.isdigit() or not 8 <= len(barcode) <= 14:
-        raise ValueError("8–14 rakamdan oluşan geçerli bir barkod girin.")
-
+        raise ValueError("Enter a valid barcode containing 8–14 digits.")
     amount_g = float(amount_g)
     if amount_g <= 0 or amount_g > 10000:
-        raise ValueError("amount_g 0'dan büyük ve 10000 veya daha küçük olmalıdır.")
+        raise ValueError("amount_g must be > 0 and <= 10000.")
 
-    data = _request(
-        f"{OFF_BASE}/api/v3/product/{barcode}",
-        params={"fields": FIELDS},
+    data = _get_json(
+        f"{OFF_PRODUCT_BASE}/api/v3/product/{barcode}",
+        params={"fields": ",".join(PRODUCT_FIELDS)},
     )
-    if data.get("_off_error"):
-        return {
-            "status": data["_off_error"],
-            "barcode": barcode,
-            "message": data.get("_off_message"),
-            "data_source": "Open Food Facts",
-        }
-
     if data.get("status") != "success" or not isinstance(data.get("product"), dict):
         return {
             "status": "not_found",
             "barcode": barcode,
-            "message": "Bu barkod Open Food Facts'te bulunamadı.",
+            "message": "This barcode was not found in Open Food Facts.",
             "data_source": "Open Food Facts",
         }
 
@@ -265,10 +259,7 @@ def get_packaged_food_nutrition(
             "status": "unsupported_nutrition_basis",
             "barcode": barcode,
             "product": product,
-            "message": (
-                "Besin tablosu 100 g bazında değil. Gram üzerinden ölçekleme yapılmadı. "
-                "100 ml verisini gram kabul etmeyin."
-            ),
+            "message": "Nutrition basis is not 100 g; gram scaling was not performed.",
         }
 
     per_100 = product["nutrition_per_100g_or_100ml"]
@@ -285,11 +276,13 @@ def get_packaged_food_nutrition(
         "product": product,
         "amount_g": amount_g,
         "nutrition_for_amount": scaled,
-        "nutrition_basis": "100 g verileri istenen gramaja ölçeklendi.",
-        "missing_nutrients": [key for key, value in per_100.items()
-                              if key.endswith("_per_100g") and value is None],
+        "nutrition_basis": "100 g values scaled to requested grams.",
+        "missing_nutrients": [
+            key for key, value in per_100.items()
+            if key.endswith("_per_100g") and value is None
+        ],
         "important": (
-            "Eksik değerler sıfır değil, bilinmiyor demektir. Ürün etiketini kontrol edin. "
-            "Sıvı ürünlerde 100 ml değerlerini gram değerleriyle karıştırmayın."
+            "Missing values are unknown, not zero. Check the package label. "
+            "Do not treat per-100-ml values as per-100-g values."
         ),
     }
