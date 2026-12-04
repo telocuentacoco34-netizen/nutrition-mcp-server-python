@@ -1,6 +1,7 @@
 """
 Remote Nutrition MCP server for Claude.ai on Render.
-USDA tools are preserved; Open Food Facts tools are added.
+USDA tools are preserved; Open Food Facts uses Search-a-licious for text search
+and the Open Food Facts v3 product endpoint for barcode lookups.
 Requires MCP Python SDK 1.x: mcp>=1.30,<2
 """
 import hmac
@@ -61,21 +62,16 @@ def search_and_calculate_nutrition(query: str, amount_g: float = 100) -> dict[st
     return calculate_nutrition(query=query, amount_g=amount_g)
 
 @mcp.tool()
-def search_packaged_food(query: str, limit: int = 8, country: str = "en:turkey") -> dict[str, Any]:
+def search_packaged_food(query: str, limit: int = 8, country: str = "") -> dict[str, Any]:
     """
-    Search packaged foods in Open Food Facts by text.
-    Returns product names, brands, barcodes and available nutrition per 100 g/100 ml.
-    Search is rate-limited by Open Food Facts; do not call for every keystroke.
+    Search packaged foods with Search-a-licious.
+    Searches Turkish and English; no country filter is applied by default.
     """
     return search_packaged_food_impl(query=query, limit=limit, country=country)
 
 @mcp.tool()
 def get_packaged_food_nutrition(barcode: str, amount_g: float = 100) -> dict[str, Any]:
-    """
-    Retrieve an Open Food Facts product by barcode and scale available per-100-g
-    nutrition to the requested gram amount. For liquids, use grams only when the
-    product data is per 100 g; do not silently treat ml as grams.
-    """
+    """Retrieve an Open Food Facts product by barcode and scale per-100-g values."""
     return get_packaged_food_nutrition_impl(barcode=barcode, amount_g=amount_g)
 
 class BearerAuthMiddleware:
@@ -87,16 +83,13 @@ class BearerAuthMiddleware:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-
         path = scope.get("path", "")
         if path.startswith("/.well-known/"):
             await self.app(scope, receive, send)
             return
-
         headers = dict(scope.get("headers", []))
         supplied = headers.get(b"authorization", b"").decode("latin1")
         expected = f"Bearer {self.token}"
-
         if not hmac.compare_digest(supplied, expected):
             body = b'{"error":"Unauthorized"}'
             await send({
@@ -109,7 +102,6 @@ class BearerAuthMiddleware:
             })
             await send({"type": "http.response.body", "body": body})
             return
-
         await self.app(scope, receive, send)
 
 mcp_http_app = mcp.streamable_http_app()
