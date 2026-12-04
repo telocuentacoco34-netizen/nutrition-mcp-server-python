@@ -1,128 +1,56 @@
-"""
-Nutrition tool functions using official MCP pattern
-"""
-
-import asyncio
+import os
+from typing import Any
 import requests
-from typing import Dict, List, Any
-from utils import (
-    parse_amount_and_get_multiplier,
-    format_nutrition_data,
-    format_search_results,
-)
 
-# Global API key (set by main.py)
-API_KEY = None
+BASE_URL = "https://api.nal.usda.gov/fdc/v1"
+NUTRIENT_IDS = {"energy_kcal": {1008, 2048}, "protein_g": {1003}, "fat_g": {1004}, "carbohydrate_g": {1005}, "fiber_g": {1079}, "sugars_g": {2000}, "saturated_fat_g": {1258}, "sodium_mg": {1093}}
 
+def _key():
+    value = os.getenv("USDA_API_KEY", "").strip()
+    if not value: raise RuntimeError("USDA_API_KEY is not configured.")
+    return value
 
-async def get_food_search(query: str, limit: int = 10) -> str:
-    """Search for food items and return formatted results"""
-    if not API_KEY:
-        raise Exception("USDA API key not configured")
+def _request(method, path, **kwargs):
+    params = {"api_key": _key(), **kwargs.pop("params", {})}
+    response = requests.request(method, BASE_URL + path, params=params, timeout=25, **kwargs)
+    response.raise_for_status(); return response.json()
 
-    url = f"https://api.nal.usda.gov/fdc/v1/foods/search"
+def search_food_items(query: str, limit: int = 8) -> dict[str, Any]:
+    query = (query or "").strip()
+    if len(query) < 2: return {"status":"needs_more_detail","message":"Enter at least two characters."}
+    limit = max(1, min(int(limit), 20))
+    payload = {"query":query,"pageSize":limit,"pageNumber":1,"dataType":["Foundation","SR Legacy","Survey (FNDDS)","Branded"]}
+    data = _request("POST", "/foods/search", json=payload)
+    candidates = [{"fdc_id":x.get("fdcId"),"description":x.get("description"),"data_type":x.get("dataType"),"brand_owner":x.get("brandOwner"),"brand_name":x.get("brandName"),"gtin_upc":x.get("gtinUpc"),"ingredients":x.get("ingredients")} for x in data.get("foods", [])]
+    return {"status":"ok" if candidates else "no_results","query":query,"total_hits_reported":data.get("totalHits"),"candidates":candidates,"next_step":"Choose the matching record and use its fdc_id for nutrition."}
 
-    payload = {
-        "query": query,
-        "pageSize": limit,
-        "dataType": ["Foundation", "SR Legacy", "Survey (FNDDS)", "Branded"],
-        "sortBy": "dataType.keyword",
-        "sortOrder": "asc",
-    }
+def _nutrients(food):
+    found = {}
+    for item in food.get("foodNutrients", []):
+        n = item.get("nutrient", {}); nid = n.get("id", item.get("nutrientId")); amount = item.get("amount", item.get("value"))
+        if amount is None: continue
+        for name, ids in NUTRIENT_IDS.items():
+            if nid in ids and (name not in found or nid == 1008): found[name] = float(amount)
+    if "energy_kcal" not in found:
+        for item in food.get("foodNutrients", []):
+            n = item.get("nutrient", {})
+            if n.get("id", item.get("nutrientId")) == 1062:
+                amount = item.get("amount", item.get("value"))
+                if amount is not None: found["energy_kcal"] = float(amount) / 4.184; break
+    return {name:found.get(name) for name in NUTRIENT_IDS}
 
-    params = {"api_key": API_KEY}
+def get_nutrition_by_id(fdc_id: int, amount_g: float = 100) -> dict[str, Any]:
+    amount_g = float(amount_g)
+    if amount_g <= 0 or amount_g > 10000: raise ValueError("amount_g must be > 0 and <= 10000.")
+    food = _request("GET", f"/food/{int(fdc_id)}"); base = _nutrients(food); factor = amount_g / 100
+    scaled = {k:(round(v*factor, 2) if v is not None else None) for k,v in base.items()}
+    return {"status":"ok","fdc_id":food.get("fdcId",int(fdc_id)),"description":food.get("description"),"data_type":food.get("dataType"),"brand_owner":food.get("brandOwner"),"amount_g":amount_g,"nutrition":scaled,"nutrition_basis":"USDA record scaled from 100 g; null means the database did not provide that nutrient.","warning":"Values vary by variety, brand and preparation. Check packaged-food labels when available."}
 
-    # Use asyncio to run blocking request in thread pool
-    loop = asyncio.get_event_loop()
-    response = await loop.run_in_executor(
-        None, lambda: requests.post(url, json=payload, params=params, timeout=10)
-    )
-
-    if not response.ok:
-        raise Exception(f"USDA API error {response.status_code}: {response.text}")
-
-    data = response.json()
-
-    if not data.get("foods"):
-        raise Exception(f"No food items found for '{query}'")
-
-    results = [
-        {
-            "fdcId": food["fdcId"],
-            "description": food["description"],
-            "dataType": food["dataType"],
-            "brandOwner": food.get("brandOwner"),
-            "ingredients": food.get("ingredients"),
-        }
-        for food in data["foods"]
-    ]
-
-    return format_search_results(results, query)
-
-
-async def get_nutrition_by_id(fdc_id: int, amount: str = "100g") -> str:
-    """Get detailed nutrition data for a specific food ID"""
-    if not API_KEY:
-        raise Exception("USDA API key not configured")
-
-    url = f"https://api.nal.usda.gov/fdc/v1/food/{fdc_id}"
-    params = {"api_key": API_KEY}
-
-    loop = asyncio.get_event_loop()
-    response = await loop.run_in_executor(
-        None, lambda: requests.get(url, params=params, timeout=10)
-    )
-
-    if not response.ok:
-        raise Exception(f"USDA API error {response.status_code}: {response.text}")
-
-    data = response.json()
-
-    # Extract nutrients and food portions
-    nutrients = data.get("foodNutrients", [])
-    food_portions = data.get("foodPortions", [])
-
-    def get_nutrient_value(nutrient_name: str) -> float:
-        for nutrient in nutrients:
-            if (
-                nutrient_name.lower()
-                in nutrient.get("nutrient", {}).get("name", "").lower()
-            ):
-                return nutrient.get("amount", 0)
-        return 0
-
-    # Parse amount using USDA portion data
-    multiplier, portion_note = parse_amount_and_get_multiplier(amount, food_portions)
-
-    # Get base values (per 100g) and apply multiplier
-    nutrition_data = {
-        "name": data.get("description", f"Food Item {fdc_id}"),
-        "calories": get_nutrient_value("Energy") * multiplier,
-        "protein": get_nutrient_value("Protein") * multiplier,
-        "carbs": get_nutrient_value("Carbohydrate") * multiplier,
-        "fat": get_nutrient_value("Total lipid") * multiplier,
-        "fiber": get_nutrient_value("Fiber") * multiplier,
-        "sugar": get_nutrient_value("Sugars") * multiplier,
-        "serving_size": amount,
-        "portion_note": portion_note,
-    }
-
-    return format_nutrition_data(nutrition_data)
-
-
-async def search_nutrition_quick(ingredient: str, amount: str = "100g") -> str:
-    """Quick search and get nutrition data for best match"""
-    # Search for the ingredient
-    search_results = await get_food_search(ingredient, limit=1)
-
-    # Extract FDC ID from search results (simple parsing)
-    import re
-
-    match = re.search(r"ID: (\d+)", search_results)
-    if not match:
-        raise Exception(f"No food items found for '{ingredient}'")
-
-    fdc_id = int(match.group(1))
-
-    # Get nutrition for the first result
-    return await get_nutrition_by_id(fdc_id, amount)
+def calculate_nutrition(query: str, amount_g: float = 100) -> dict[str, Any]:
+    result = search_food_items(query, 8); candidates = result.get("candidates", [])
+    if not candidates: return result
+    norm = " ".join(query.lower().split())
+    exact = [x for x in candidates if " ".join((x.get("description") or "").lower().split()) == norm]
+    if len(exact) == 1:
+        answer = get_nutrition_by_id(exact[0]["fdc_id"], amount_g); answer["match_selection"] = "exact description match"; return answer
+    return {"status":"choose_food","query":query,"message":"Multiple possible records. Choose the correct food before calculation; no result was selected automatically.","candidates":candidates}
