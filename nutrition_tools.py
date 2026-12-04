@@ -39,12 +39,71 @@ def _nutrients(food):
                 if amount is not None: found["energy_kcal"] = float(amount) / 4.184; break
     return {name:found.get(name) for name in NUTRIENT_IDS}
 
+def _household_portions(food: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return only household portions explicitly supplied by the USDA record."""
+    portions = []
+    for item in food.get("foodPortions") or []:
+        gram_weight = item.get("gramWeight")
+        try:
+            gram_weight = float(gram_weight)
+        except (TypeError, ValueError):
+            continue
+        if gram_weight <= 0:
+            continue
+
+        measure_unit = item.get("measureUnit") or {}
+        portions.append({
+            "amount": item.get("amount"),
+            "modifier": item.get("modifier"),
+            "gram_weight": round(gram_weight, 4),
+            "measure_unit": measure_unit.get("name") if isinstance(measure_unit, dict) else None,
+            "portion_description": item.get("portionDescription"),
+            "sequence_number": item.get("sequenceNumber"),
+            "source": "USDA FoodData Central foodPortions",
+        })
+    return portions
+
+
 def get_nutrition_by_id(fdc_id: int, amount_g: float = 100) -> dict[str, Any]:
     amount_g = float(amount_g)
-    if amount_g <= 0 or amount_g > 10000: raise ValueError("amount_g must be > 0 and <= 10000.")
-    food = _request("GET", f"/food/{int(fdc_id)}"); base = _nutrients(food); factor = amount_g / 100
-    scaled = {k:(round(v*factor, 2) if v is not None else None) for k,v in base.items()}
-    return {"status":"ok","fdc_id":food.get("fdcId",int(fdc_id)),"description":food.get("description"),"data_type":food.get("dataType"),"brand_owner":food.get("brandOwner"),"amount_g":amount_g,"nutrition":scaled,"nutrition_basis":"USDA record scaled from 100 g; null means the database did not provide that nutrient.","warning":"Values vary by variety, brand and preparation. Check packaged-food labels when available."}
+    if amount_g <= 0 or amount_g > 10000:
+        raise ValueError("amount_g must be > 0 and <= 10000.")
+
+    food = _request("GET", f"/food/{int(fdc_id)}")
+    base = _nutrients(food)
+    factor = amount_g / 100
+    scaled = {
+        key: (round(value * factor, 2) if value is not None else None)
+        for key, value in base.items()
+    }
+    portions = _household_portions(food)
+
+    return {
+        "status": "ok",
+        "fdc_id": food.get("fdcId", int(fdc_id)),
+        "description": food.get("description"),
+        "data_type": food.get("dataType"),
+        "brand_owner": food.get("brandOwner"),
+        "amount_g": amount_g,
+        "nutrition": scaled,
+        "nutrition_basis": "USDA record scaled from 100 g; null means the database did not provide that nutrient.",
+        "household_portions": portions,
+        "household_portions_status": (
+            "available" if portions else "not_provided_by_this_usda_record"
+        ),
+        "household_portions_instruction": (
+            "Use only these USDA-listed gram weights for piece, cup, tablespoon or other "
+            "household measures. Multiply gram_weight by the requested count, then use "
+            "get_food_nutrition with that total amount_g. Match the portion modifier and "
+            "description carefully. If no matching portion is listed, do not present an "
+            "estimated household weight as USDA-verified; label any estimate clearly."
+        ),
+        "warning": (
+            "Values vary by variety, brand and preparation. Check packaged-food labels "
+            "when available. USDA household portions are record-specific and may not "
+            "represent every size or variety sold in Türkiye."
+        ),
+    }
 
 def calculate_nutrition(query: str, amount_g: float = 100) -> dict[str, Any]:
     result = search_food_items(query, 8); candidates = result.get("candidates", [])
