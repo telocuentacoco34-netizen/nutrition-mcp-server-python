@@ -39,7 +39,10 @@ mcp = FastMCP(
         "packaged products. Search first; if multiple foods could match, ask the "
         "user to choose. Use gram amounts. Missing nutrient values are unknown, "
         "not zero. Open Food Facts entries are community-contributed and may be "
-        "incomplete or inaccurate; always identify the source."
+        "incomplete or inaccurate; always identify the source. For packaged foods, "
+        "check ingredient text conservatively for gluten, oats and cow-milk derivatives. "
+        "A missing ingredient list means suitability is unknown, not safe. Never infer "
+        "unsweetened status from low sugar values alone. Keep g and ml bases separate."
     ),
     json_response=True,
     stateless_http=True,
@@ -70,9 +73,11 @@ def search_packaged_food(query: str, limit: int = 8, country: str = "") -> dict[
     return search_packaged_food_impl(query=query, limit=limit, country=country)
 
 @mcp.tool()
-def get_packaged_food_nutrition(barcode: str, amount_g: float = 100) -> dict[str, Any]:
-    """Retrieve an Open Food Facts product by barcode and scale per-100-g values."""
-    return get_packaged_food_nutrition_impl(barcode=barcode, amount_g=amount_g)
+def get_packaged_food_nutrition(
+    barcode: str, amount: float = 100, unit: str = "g"
+) -> dict[str, Any]:
+    """Retrieve product nutrition with explicit g/ml/serving basis and ingredient screening."""
+    return get_packaged_food_nutrition_impl(barcode=barcode, amount=amount, unit=unit)
 
 class BearerAuthMiddleware:
     def __init__(self, app: ASGIApp, token: str):
