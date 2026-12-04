@@ -1,73 +1,28 @@
-# Nutrition MCP Server Setup
+# Personal Nutrition MCP for Claude.ai
 
-[YouTube Walkthrough](https://youtu.be/Qkspb91-EZU)
+Remote MCP server for USDA FoodData Central.
 
-## Prerequisites
-- Python 3.8+ (pre-installed on most systems)
-- USDA API key (free): https://fdc.nal.usda.gov/api-key-signup
+## Tools
+- `search_food(query, limit=8)`: returns USDA candidate records.
+- `get_food_nutrition(fdc_id, amount_g=100)`: returns nutrition for a selected record and gram amount.
+- `search_and_calculate_nutrition(query, amount_g=100)`: calculates only for a unique exact description match; otherwise returns candidates.
 
-## Installation
+Missing nutrient values are `null`, not zero. Portion guessing is deliberately avoided; use gram weights.
 
-1. **Download or clone the repo**
+## Render deployment
+Push these files to the root of your GitHub repository, replacing matching files. In Render create a Blueprint from the repo, or a Web Service using build command `pip install -r requirements.txt` and start command `python main.py`.
 
-2. **Create virtual environment and install:**
-Navigate to the folder and run:
-```bash
-python3 -m venv nutrition-env
-source nutrition-env/bin/activate
-pip install -r requirements.txt
-```
+Set these Render environment variables:
+- `USDA_API_KEY`: your private FoodData Central key.
+- `MCP_ACCESS_TOKEN`: a different random secret of at least 24 characters.
 
-3. **Test the server:**
-```bash
-USDA_API_KEY=your_key_here python main.py
-```
-Press Ctrl+C to stop.
+Do not share either secret in chat or commit them to GitHub.
 
-## Claude Desktop Configuration
+## Claude.ai custom connector
+- URL: `https://YOUR-RENDER-SERVICE.onrender.com/mcp`
+- Authentication: No sign in
+- Request header: `Authorization`
+- Value: `Bearer YOUR_MCP_ACCESS_TOKEN`
 
-4. **Generate config automatically:**
-```bash
-python generate_config.py
-```
-
-This will output the exact configuration and file location for your system.
-
-5. **Add your API key** to the generated config, replacing `YOUR_API_KEY_HERE`
-
-6. **Restart Claude Desktop**
-
-## Usage
-- "Search for tofu products"
-- "Get nutrition for FDC ID 16213"
-- "What are the macros for chicken breast?"
-
-## Troubleshooting
-- **Virtual environment:** If `source` command fails, try `nutrition-env\Scripts\activate` on Windows
-- **API errors:** Verify your USDA API key is correct
-- **Path errors:** Use absolute paths from `generate_config.py` output
-- **Python not found:** Try `python` instead of `python3` on Windows
-
----
-
-## Meal Planning Project Setup
-
-Want to create AI-powered meal plans? Here's how to set up a nutrition-focused Claude project:
-
-### 1. Create New Project
-- Open Claude Desktop
-- Click "+" to create new project
-- Name it "Meal Planner"
-
-### 2. Add System Prompt
-- Click the settings icon in your project
-- Copy the system prompt from [meal_planner_prompt.md](meal_planner_prompt.md)
-- Edit the **USER INPUTS** section:
-  - Change diet type (vegan, keto, etc.)
-  - Update calorie/protein targets
-  - Replace fixed meals with your breakfast/snacks and their macros
-
-### 3. Usage
-Start conversations with: "I want to plan lunch and dinner for this week. Let's brainstorm some ideas."
-
-The AI will use the nutrition MCP server to calculate exact portions and create detailed meal plans with shopping lists.
+## Scope
+This first version uses USDA only. Open Food Facts and TÜRKOMP are not connected yet. Render free services may sleep while idle. USDA data can vary by food record; select the correct record and check packaged-food labels.
